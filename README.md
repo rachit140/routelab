@@ -32,19 +32,7 @@ Internet is needed for CDN libraries, the first Python runtime load, live maps a
 - tests/: cinema/network recovery and preset path correctness
 - .github/workflows/pages.yml: static GitHub Pages deployment
 
-## Publish to GitHub
-1. Create an empty public repository named `routelab` on GitHub. Do not initialize it with another README.
-2. Extract this source archive, then open a terminal in its root (the folder containing this README).
-3. Run the following, replacing rachit140 with your GitHub username:
 
-```sh
-git init
-git add .
-git commit -m "Release RouteLab pathfinding visualizer"
-git branch -M main
-git remote add origin https://github.com/rachit140/routelab.git
-git push -u origin main
-```
 4. In the repository, select Settings → Pages → Source → GitHub Actions. Run/re-run the Deploy RouteLab workflow if the initial run failed before enabling Pages.
 5. Open the URL shown by the successful workflow. Add that URL and a short description under the repository's About section.
 
