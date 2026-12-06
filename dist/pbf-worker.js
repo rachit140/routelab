@@ -1,0 +1,36 @@
+/* Local OSM PBF reader. Format: https://wiki.openstreetmap.org/wiki/PBF_Format
+ * Two scans keep only selected nodes, then build walking edges. No file upload.
+ */
+'use strict';
+const LIMIT=32*1024*1024,decoder=new TextDecoder();
+class PB {
+ constructor(bytes){this.b=bytes;this.p=0}
+ varint(){let n=0n;for(let s=0n;s<70n;s+=7n){if(this.p>=this.b.length)throw Error('Truncated PBF integer');const v=this.b[this.p++];n|=BigInt(v&127)<<s;if(!(v&128)){if(n>0xffffffffffffffffn)throw Error('Invalid PBF integer');return n}}throw Error('Invalid PBF integer')}
+ bytes(n){if(!Number.isSafeInteger(n)||n<0||this.p+n>this.b.length)throw Error('Truncated PBF block');const b=this.b.subarray(this.p,this.p+n);this.p+=n;return b}
+}
+function fields(bytes){const p=new PB(bytes),out=new Map();while(p.p<p.b.length){const tag=Number(p.varint()),id=Math.floor(tag/8),wire=tag%8;if(!id)throw Error('Invalid PBF field');let v;if(wire===0)v=p.varint();else if(wire===2)v=p.bytes(Number(p.varint()));else if(wire===1||wire===5){p.bytes(wire===1?8:4);continue}else throw Error('Unsupported PBF wire type');if(!out.has(id))out.set(id,[]);out.get(id).push(v)}return out}
+const one=(f,k,d)=>f.get(k)?.[0]??d;
+const zig=n=>(n>>1n)^(-(n&1n));
+function number(n){const v=Number(n);if(!Number.isSafeInteger(v))throw Error('PBF value exceeds safe numeric range');return v}
+function packed(f,k,signed=false){const out=[];for(const value of f.get(k)||[]){if(typeof value==='bigint'){out.push(signed?zig(value):value);continue}const p=new PB(value);while(p.p<p.b.length){const n=p.varint();out.push(signed?zig(n):n)}}return out}
+async function unpack(bytes){const f=fields(bytes);if(f.has(1)){const b=one(f,1);if(b.length>=LIMIT)throw Error('PBF block is too large');return b}if(!f.has(3))throw Error('Unsupported PBF compression. Use a standard zlib-compressed .osm.pbf extract.');const size=number(one(f,2,0n));if(size<=0||size>=LIMIT)throw Error('Invalid PBF uncompressed size');if(typeof DecompressionStream==='undefined')throw Error('PBF import requires a browser with DecompressionStream support.');const reader=new Blob([one(f,3)]).stream().pipeThrough(new DecompressionStream('deflate')).getReader(),chunks=[];let total=0;try{while(true){const {value,done}=await reader.read();if(done)break;total+=value.length;if(total>size){await reader.cancel();throw Error('PBF decompressed size exceeds header')}chunks.push(value)}}finally{reader.releaseLock()}if(total!==size)throw Error('PBF decompressed size mismatch');const out=new Uint8Array(total);let at=0;for(const c of chunks){out.set(c,at);at+=c.length}return out}
+async function scan(file,pass,visit,progress){let offset=0,header=false;while(offset<file.size){if(file.size-offset<4)throw Error('Truncated PBF header');const raw=await file.slice(offset,offset+4).arrayBuffer(),length=new DataView(raw).getUint32(0);offset+=4;if(!length||length>=65536||offset+length>file.size)throw Error('Invalid PBF header length');const h=fields(new Uint8Array(await file.slice(offset,offset+length).arrayBuffer()));offset+=length;const type=decoder.decode(one(h,1,new Uint8Array())),size=number(one(h,3,0n));if(size<=0||size>LIMIT+65536||offset+size>file.size)throw Error('Truncated or oversized PBF data block');if(type==='OSMHeader'||type==='OSMData'){const b=await unpack(new Uint8Array(await file.slice(offset,offset+size).arrayBuffer()));if(type==='OSMHeader'){for(const feature of fields(b).get(4)||[]){const name=decoder.decode(feature);if(!['OsmSchema-V0.6','DenseNodes'].includes(name))throw Error('Unsupported PBF required feature: '+name)}header=true}else{if(!header)throw Error('Missing OSM PBF header');visit(b)}}offset+=size;progress({pass,percent:Math.round(((pass-1)+offset/file.size)*50)})}if(!header)throw Error('Not an OSM PBF file')}
+function haversine(a,b){const r=Math.PI/180,x=Math.sin((b[0]-a[0])*r/2)**2+Math.cos(a[0]*r)*Math.cos(b[0]*r)*Math.sin((b[1]-a[1])*r/2)**2;return 6371000*2*Math.asin(Math.min(1,Math.sqrt(x)))}
+async function parsePBF(file,bounds,progress=()=>{}){
+ const selected=new Map(),nodes={},edges=[];let scanned=0;
+ const inside=p=>!bounds||(p[0]>=bounds[0]&&p[0]<=bounds[2]&&p[1]>=bounds[1]&&p[1]<=bounds[3]);
+ function block(bytes,pass){const f=fields(bytes),gran=number(one(f,17,100n)),latOffset=number(BigInt.asIntN(64,one(f,19,0n))),lonOffset=number(BigInt.asIntN(64,one(f,20,0n)));
+ const coordinate=(lat,lon)=>[(latOffset+gran*number(lat))*1e-9,(lonOffset+gran*number(lon))*1e-9];
+ function add(id,lat,lon){const p=coordinate(lat,lon);if(Math.abs(p[0])>90||Math.abs(p[1])>180)throw Error('Invalid PBF coordinate');scanned++;if(inside(p)){selected.set(String(id),p);if(selected.size>250000)throw Error('Area contains over 250,000 nodes. Zoom in and import visible area.')}}
+ const strings=pass===2?(fields(one(f,1,new Uint8Array())).get(1)||[]).map(x=>decoder.decode(x)):[];
+ for(const raw of f.get(2)||[]){const g=fields(raw);
+ if(pass===1){for(const rawNode of g.get(1)||[]){const n=fields(rawNode);if(!n.has(1)||!n.has(8)||!n.has(9))throw Error('Incomplete PBF node');add(zig(one(n,1)),zig(one(n,8)),zig(one(n,9)))}for(const dense of g.get(2)||[]){const d=fields(dense),ids=packed(d,1,true),lats=packed(d,8,true),lons=packed(d,9,true);if(ids.length!==lats.length||ids.length!==lons.length)throw Error('Invalid dense node arrays');let id=0n,lat=0n,lon=0n;for(let i=0;i<ids.length;i++){id+=ids[i];lat+=lats[i];lon+=lons[i];add(id,lat,lon)}}}
+ else for(const rawWay of g.get(3)||[]){const w=fields(rawWay),keys=packed(w,2),values=packed(w,3),tags={};if(keys.length!==values.length)throw Error('Invalid PBF tags');for(let i=0;i<keys.length;i++){const k=number(keys[i]),v=number(values[i]);if(k>=strings.length||v>=strings.length)throw Error('Invalid PBF string reference');tags[strings[k]]=strings[v]}
+ if(!tags.highway||/^(motorway|motorway_link|trunk|trunk_link|construction|proposed|raceway)$/.test(tags.highway)||['private','no'].includes(tags.access)||tags.foot==='no')continue;
+ let id=0n,previous=null;for(const delta of packed(w,8,true)){id+=delta;const current=String(id);if(previous!==null){const a=selected.get(previous),b=selected.get(current);if(!bounds&&(!a||!b))throw Error('PBF is missing road nodes. Use a complete extract.');if(a&&b){nodes[previous]=a;nodes[current]=b;const length=haversine(a,b);if(tags['oneway:foot']!=='-1')edges.push({u:previous,v:current,length});if(!['yes','1'].includes(tags['oneway:foot']))edges.push({u:current,v:previous,length});if(edges.length>100000)throw Error('Area exceeds 100,000 road edges. Zoom in and import visible area.')}}previous=current;}
+ }
+ }}
+ await scan(file,1,b=>block(b,1),progress);if(!selected.size)throw Error('No nodes in the selected area. Move the map inside this extract and retry.');await scan(file,2,b=>block(b,2),progress);if(!edges.length)throw Error('No walkable roads in this area. Move or enlarge the selected area.');return {nodes,edges,name:'Imported PBF walking network',...(bounds?{bounds}:{}),importInfo:{scannedNodes:scanned,clipped:!!bounds}};
+}
+if(typeof self!=='undefined')self.onmessage=async e=>{try{const graph=await parsePBF(e.data.file,e.data.bounds,p=>self.postMessage({progress:p}));self.postMessage({graph})}catch(e){self.postMessage({error:e.message})}};
+if(typeof module!=='undefined')module.exports={parsePBF};
